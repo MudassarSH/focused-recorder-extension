@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Focused Screen Recorder</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="container">
+    <h1>Focused Screen Recorder</h1>
+    
+    <div class="status-section">
+      <div id="status" class="status">Ready to record</div>
+      <div id="timer" class="timer">00:00</div>
+    </div>
+    
+    <div class="controls-section">
+      <button id="startBtn" class="btn start-btn">Start Recording</button>
+      <button id="stopBtn" class="btn stop-btn" disabled>Stop Recording</button>
+    </div>
+    
+    <div class="settings-section">
+      <h2>Recording Settings</h2>
+      
+      <div class="padding-settings">
+        <h3>Content Area Padding (pixels)</h3>
+        
+        <div class="padding-inputs">
+          <div class="input-group">
+            <label for="leftPadding">Left:</label>
+            <input type="number" id="leftPadding" min="0" value="0">
+          </div>
+          
+          <div class="input-group">
+            <label for="rightPadding">Right:</label>
+            <input type="number" id="rightPadding" min="0" value="0">
+          </div>
+          
+          <div class="input-group">
+            <label for="topPadding">Top:</label>
+            <input type="number" id="topPadding" min="0" value="0">
+          </div>
+          
+          <div class="input-group">
+            <label for="bottomPadding">Bottom:</label>
+            <input type="number" id="bottomPadding" min="0" value="0">
+          </div>
+        </div>
+      </div>
+      
+      <div class="quality-settings">
+        <h3>Quality Settings</h3>
+        
+        <div class="input-group">
+          <label for="frameRate">Max Frame Rate (fps):</label>
+          <input type="number" id="frameRate" min="1" max="30" value="15">
+        </div>
+        
+        <div class="input-group">
+          <label for="scaleFactor">Scale Factor:</label>
+          <select id="scaleFactor">
+            <option value="1">100% (Original Size)</option>
+            <option value="0.75">75%</option>
+            <option value="0.5" selected>50%</option>
+            <option value="0.25">25%</option>
+          </select>
+        </div>
+      </div>
+    </div>
+    
+    <div class="detection-section">
+      <h2>Content Area Detection</h2>
+      <button id="detectBtn" class="btn detect-btn">Detect Content Area</button>
+      <button id="manualSelectBtn" class="btn manual-select-btn">Manually Select Area</button>
+      <div id="detectionStatus" class="detection-status">Not detected</div>
+    </div>
+    
+    <div class="info-section">
+      <p>This extension records only the main content area of the page, excluding sidebars and headers.</p>
+    </div>
+  </div>
+  
+  <script src="popup.js"></script>
+</body>
+</html>
