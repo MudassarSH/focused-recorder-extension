@@ -70,6 +70,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     case 'downloadReady':
       // Content script has prepared the download
       notifyPopupOfRecordingSaved(message.success, message.message);
+
+      // Force UI/status sync after any stop that results in a download
+      stopTimer();
+      isRecording = false;
+      notifyPopupOfRecordingStatus(false);
+      notifyPopupOfTimerUpdate(0);
+
+      // Redundant resync in case first broadcast is missed
+      setTimeout(() => {
+        notifyPopupOfRecordingStatus(false);
+        notifyPopupOfTimerUpdate(0);
+      }, 150);
+
       sendResponse({ success: true });
       break;
       
@@ -158,13 +171,19 @@ async function stopRecording() {
       });
     });
     
-    // Stop timer
+    // Stop timer and mark state
     stopTimer();
-    
     isRecording = false;
     
-    // Notify popup
+    // Force UI resync: broadcast recordingStatus=false and timerUpdate=0
     notifyPopupOfRecordingStatus(false);
+    notifyPopupOfTimerUpdate(0);
+
+    // Redundant resync in case the first message is missed
+    setTimeout(() => {
+      notifyPopupOfRecordingStatus(false);
+      notifyPopupOfTimerUpdate(0);
+    }, 150);
     
     return { success: true };
   } catch (error) {
@@ -243,18 +262,91 @@ function cleanup() {
   recordingTabId = null;
 }
 function notifyPopupOfRecordingStatus(recording) {
-  chrome.runtime.sendMessage({ type: 'recordingStatus', isRecording: recording })
-    .catch(error => console.log('Failed to notify popup:', error));
+  try {
+    // Primary broadcast to popup
+    chrome.runtime.sendMessage({ type: 'recordingStatus', isRecording: recording })
+      .catch(error => console.log('Failed to notify popup:', error));
+
+    // Redundant broadcast to active tab (content script), in case popup misses the runtime message
+    chrome.tabs.query({active: true, currentWindow: true}, function(tabs) {
+      if (tabs && tabs.length) {
+        try {
+          chrome.tabs.sendMessage(tabs[0].id, { type: 'recordingStatus', isRecording: recording }, () => {
+            const err = chrome.runtime.lastError;
+            if (err) console.log('Tabs message (recordingStatus) error:', err);
+          });
+        } catch (e) {
+          console.log('Tabs sendMessage exception (recordingStatus):', e);
+        }
+      }
+    });
+
+    // Force UI reset signal for popup when transitioning to not recording
+    if (!recording) {
+      chrome.runtime.sendMessage({ type: 'forceUiReset' })
+        .catch(error => console.log('Failed to force UI reset:', error));
+    }
+  } catch (e) {
+    console.log('notifyPopupOfRecordingStatus exception:', e);
+  }
 }
 
 function notifyPopupOfTimerUpdate(seconds) {
-  chrome.runtime.sendMessage({ type: 'timerUpdate', seconds: seconds })
-    .catch(error => console.log('Failed to update timer:', error));
+  try {
+    // Primary broadcast to popup
+    chrome.runtime.sendMessage({ type: 'timerUpdate', seconds: seconds })
+      .catch(error => console.log('Failed to update timer:', error));
+
+    // Redundant broadcast to active tab
+    chrome.tabs.query({active: true, currentWindow: true}, function(tabs) {
+      if (tabs && tabs.length) {
+        try {
+          chrome.tabs.sendMessage(tabs[0].id, { type: 'timerUpdate', seconds: seconds }, () => {
+            const err = chrome.runtime.lastError;
+            if (err) console.log('Tabs message (timerUpdate) error:', err);
+          });
+        } catch (e) {
+          console.log('Tabs sendMessage exception (timerUpdate):', e);
+        }
+      }
+    });
+
+    // If timer resets to 0, also force a UI reset in popup
+    if (seconds === 0) {
+      chrome.runtime.sendMessage({ type: 'forceUiReset' })
+        .catch(error => console.log('Failed to force UI reset on timer reset:', error));
+    }
+  } catch (e) {
+    console.log('notifyPopupOfTimerUpdate exception:', e);
+  }
 }
 
 function notifyPopupOfRecordingSaved(success, message) {
-  chrome.runtime.sendMessage({ type: 'recordingSaved', success: success, message: message })
-    .catch(error => console.log('Failed to notify popup of save result:', error));
+  try {
+    // Notify popup about save result
+    chrome.runtime.sendMessage({ type: 'recordingSaved', success: success, message: message })
+      .catch(error => console.log('Failed to notify popup of save result:', error));
+
+    // Redundant notify to active tab
+    chrome.tabs.query({active: true, currentWindow: true}, function(tabs) {
+      if (tabs && tabs.length) {
+        try {
+          chrome.tabs.sendMessage(tabs[0].id, { type: 'recordingSaved', success: success, message: message }, () => {
+            const err = chrome.runtime.lastError;
+            if (err) console.log('Tabs message (recordingSaved) error:', err);
+          });
+        } catch (e) {
+          console.log('Tabs sendMessage exception (recordingSaved):', e);
+        }
+      }
+    });
+
+    // Ensure popup UI reflects non-recording after save
+    notifyPopupOfRecordingStatus(false);
+    notifyPopupOfTimerUpdate(0);
+  } catch (e) {
+    console.log('notifyPopupOfRecordingSaved exception:', e);
+  }
 }
 
 // Create an offscreen document to handle media capture
