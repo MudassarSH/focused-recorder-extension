@@ -48,11 +48,17 @@ document.addEventListener('DOMContentLoaded', function() {
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.type === 'recordingStatus') {
       updateRecordingStatus(message.isRecording);
+      if (!message.isRecording) {
+        stopTimer();
+      }
     } else if (message.type === 'detectionResult') {
       updateDetectionStatus(message.success, message.message);
     } else if (message.type === 'timerUpdate') {
       updateTimer(message.seconds);
     } else if (message.type === 'recordingSaved') {
+      // When a download completes, recording has ended; force UI reset
+      updateRecordingStatus(false);
+      stopTimer();
       updateDetectionStatus(message.success, message.message);
     }
   });
@@ -144,6 +150,8 @@ document.addEventListener('DOMContentLoaded', function() {
         settings: settings
       }, function(response) {
         if (response && response.success) {
+          // Immediately reflect recording status in UI; background will also broadcast for redundancy
+          updateRecordingStatus(true);
           startTimer();
         } else {
           updateDetectionStatus(false, response?.message || 'Failed to start recording');
@@ -157,8 +165,13 @@ document.addEventListener('DOMContentLoaded', function() {
 
     chrome.runtime.sendMessage({type: 'stopRecording'}, function(response) {
       if (response && response.success) {
+        // Immediately reset UI state in case background broadcast is delayed or missed
+        updateRecordingStatus(false);
         stopTimer();
       } else {
+        // Even if stop message fails, the user intent is to stop; force UI reset
+        updateRecordingStatus(false);
+        stopTimer();
         updateDetectionStatus(false, response?.message || 'Failed to stop recording');
       }
     });
