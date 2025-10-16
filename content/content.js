@@ -1,4 +1,3 @@
-// Content script for Focused Screen Recorder
 
 // State variables
 let contentArea = null;
@@ -30,6 +29,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
       } else {
         sendResponse({ success: true, contentArea: contentArea });
+      }
+      break;
+
+    // NEW: Provide viewport metrics for accurate CSS->video mapping in offscreen/tabCapture fallback
+    case 'getViewportInfo':
+      try {
+        const vv = window.visualViewport;
+        const info = {
+          width: vv?.width || window.innerWidth,
+          height: vv?.height || window.innerHeight,
+          pageX: vv?.pageLeft || window.pageXOffset || 0,
+          pageY: vv?.pageTop || window.pageYOffset || 0,
+          dpr: window.devicePixelRatio || 1
+        };
+        sendResponse({ success: true, viewport: info });
+      } catch (e) {
+        sendResponse({ success: false, message: e.message });
       }
       break;
       
@@ -347,21 +363,52 @@ function handleManualSelectionClick(event) {
     console.log('Content area selected manually:', selector);
     
     // Notify background script
-    chrome.runtime.sendMessage({
-      type: 'contentAreaDetected',
-      contentArea: contentArea
-    }).catch(error => console.log('Failed to notify background:', error));
+    try {
+      chrome.runtime.sendMessage({
+        type: 'contentAreaDetected',
+        contentArea: contentArea
+      }, () => {
+        const err = chrome.runtime.lastError;
+        if (err) console.log('Failed to notify background:', err);
+      });
+    } catch (error) {
+      console.log('Failed to notify background:', error);
+    }
   }
   
   isManualSelection = false;
 }
 
-// Handle hover during manual selection
+// Handle hover during manual selection (show green highlight for the container that would be selected)
 function handleManualSelectionHover(event) {
+  const overlay = document.getElementById('focused-recorder-overlay');
+  if (!overlay) return;
+
+  // Temporarily allow pointer events to pass through to detect the underlying element
+  overlay.style.pointerEvents = 'none';
   const element = document.elementFromPoint(event.clientX, event.clientY);
+  overlay.style.pointerEvents = 'auto';
+
   if (element && element.id !== 'focused-recorder-overlay') {
-    // Visual feedback for hover
-    // This could be enhanced with a highlight effect
+    const candidate = findBestParentForContent(element);
+    const rect = candidate.getBoundingClientRect();
+
+    let highlight = document.getElementById('focused-recorder-highlight');
+    if (!highlight) {
+      highlight = document.createElement('div');
+      highlight.id = 'focused-recorder-highlight';
+      highlight.style.position = 'fixed';
+      highlight.style.pointerEvents = 'none';
+      highlight.style.border = '3px solid #00ff00';
+      highlight.style.boxShadow = '0 0 0 2px rgba(0,255,0,0.4), 0 0 12px rgba(0,255,0,0.7)';
+      highlight.style.zIndex = '1000001';
+      overlay.appendChild(highlight);
+    }
+
+    highlight.style.top = rect.top + 'px';
+    highlight.style.left = rect.left + 'px';
+    highlight.style.width = rect.width + 'px';
+    highlight.style.height = rect.height + 'px';
   }
 }
 
@@ -465,10 +512,17 @@ function updateContentArea() {
   contentArea = getElementRect(selectedElement);
   
   // Notify background script of the update
-  chrome.runtime.sendMessage({
-    type: 'contentAreaDetected',
-    contentArea: contentArea
-  }).catch(error => console.log('Failed to notify background of update:', error));
+  try {
+    chrome.runtime.sendMessage({
+      type: 'contentAreaDetected',
+      contentArea: contentArea
+    }, () => {
+      const err = chrome.runtime.lastError;
+      if (err) console.log('Failed to notify background of update:', err);
+    });
+  } catch (error) {
+    console.log('Failed to notify background of update:', error);
+  }
 }
 
 // Download recording function
@@ -477,11 +531,18 @@ function downloadRecording(chunks) {
   console.log('Total data size in content:', chunks.reduce((sum, chunk) => sum + (chunk.size || 0), 0));
 
   if (!chunks || chunks.length === 0) {
-    chrome.runtime.sendMessage({
-      type: 'downloadReady',
-      success: false,
-      message: 'No recorded data available'
-    });
+    try {
+      chrome.runtime.sendMessage({
+        type: 'downloadReady',
+        success: false,
+        message: 'No recorded data available'
+      }, () => {
+        const err = chrome.runtime.lastError;
+        if (err) console.log('downloadReady error:', err);
+      });
+    } catch (e) {
+      console.log('downloadReady exception:', e);
+    }
     return;
   }
 
@@ -506,42 +567,412 @@ function downloadRecording(chunks) {
   URL.revokeObjectURL(url);
 
   // Notify background of success
-  chrome.runtime.sendMessage({
-    type: 'downloadReady',
-    success: true,
-    message: `Recording saved as ${filename}`
-  });
+  try {
+    chrome.runtime.sendMessage({
+      type: 'downloadReady',
+      success: true,
+      message: `Recording saved as ${filename}`
+    }, () => {
+      const err = chrome.runtime.lastError;
+      if (err) console.log('downloadReady error:', err);
+    });
+  } catch (e) {
+    console.log('downloadReady exception:', e);
+  }
 }
 
 // Recording variables
 let contentMediaRecorder = null;
 let contentRecordedChunks = [];
+let canvas = null;
+let canvasContext = null;
+let canvasStream = null;
+let animationFrameId = null;
+let screenVideo = null;
+let displayStream = null;
+let imageCapture = null;
+// Listener to detect Chrome banner "Stop sharing" and auto-reset UI
+let onDisplayStreamEnded = null;
 
 // Recording functions in content script
 async function startRecording(settings) {
   try {
-    console.log('CONTENT: Starting screen recording');
+    console.log('CONTENT: Starting focused screen recording');
 
-    // Use getDisplayMedia for screen recording
-    const stream = await navigator.mediaDevices.getDisplayMedia({
-      video: {
-        mediaSource: 'screen'
-      },
-      audio: false
-    });
-
-    console.log('CONTENT: Display stream created, tracks:', stream.getTracks().length);
-
-    if (stream.getVideoTracks().length === 0) {
-      throw new Error('No video tracks in display stream');
+    if (!contentArea) {
+      throw new Error('No content area detected for focused recording');
     }
 
-    const options = {
-      mimeType: 'video/webm;codecs=vp8',
-      videoBitsPerSecond: 2500000
-    };
+    // Use getDisplayMedia for screen recording (store globally so we can stop it)
+    // Prefer capturing the current tab content to avoid including browser chrome/toolbars
+    displayStream = await navigator.mediaDevices.getDisplayMedia({
+      video: {
+        preferCurrentTab: true,
+        cursor: 'always',
+        frameRate: settings?.frameRate || 30
+      },
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        sampleRate: 44100
+      }
+    });
 
-    contentMediaRecorder = new MediaRecorder(stream, options);
+    console.log('CONTENT: Display stream created, tracks:', displayStream.getTracks().length);
+    
+    if (displayStream.getVideoTracks().length === 0) {
+      throw new Error('No video tracks in display stream');
+    }
+    
+    // Hook: if the user clicks Chrome’s bottom “Stop sharing” banner, tracks end/inactivate.
+    // We auto-stop the recorder, clean up, and push UI reset to popup/background.
+    try {
+      onDisplayStreamEnded = () => {
+        console.log('CONTENT: Display stream ended/inactive (banner stop). Forcing recorder stop and UI reset.');
+        // Stop recorder if still recording
+        try {
+          if (contentMediaRecorder && contentMediaRecorder.state === 'recording') {
+            contentMediaRecorder.stop();
+          }
+        } catch (e) {}
+        // Clean up local resources
+        cleanupRecording();
+        // Broadcast non-recording status and timer reset so popup immediately reflects the change
+        try {
+          chrome.runtime.sendMessage({ type: 'recordingStatus', isRecording: false }, () => {
+            const err = chrome.runtime.lastError; if (err) console.log('recordingStatus send error:', err);
+          });
+          chrome.runtime.sendMessage({ type: 'timerUpdate', seconds: 0 }, () => {
+            const err = chrome.runtime.lastError; if (err) console.log('timerUpdate send error:', err);
+          });
+          // Also trigger forceUiReset for redundancy
+          chrome.runtime.sendMessage({ type: 'forceUiReset' }, () => {
+            const err = chrome.runtime.lastError; if (err) console.log('forceUiReset send error:', err);
+          });
+        } catch (e) {
+          console.log('CONTENT: UI reset messaging exception:', e);
+        }
+      };
+    
+      // MediaStream inactive when all tracks end
+      displayStream.addEventListener('inactive', onDisplayStreamEnded);
+      // Track-level ended hooks
+      displayStream.getVideoTracks().forEach(track => {
+        try { track.addEventListener('ended', onDisplayStreamEnded); } catch (e) { track.onended = onDisplayStreamEnded; }
+      });
+      displayStream.getAudioTracks().forEach(track => {
+        try { track.addEventListener('ended', onDisplayStreamEnded); } catch (e) { track.onended = onDisplayStreamEnded; }
+      });
+    } catch (e) {
+      console.log('CONTENT: Failed to attach banner stop listeners:', e);
+    }
+
+    // Set up canvas for focused recording (crop using DPR-aware coordinates)
+    const videoTrack = displayStream.getVideoTracks()[0];
+    try {
+      await videoTrack.applyConstraints({
+        frameRate: settings?.frameRate || 30
+      });
+    } catch (e) {
+      console.warn('CONTENT: applyConstraints failed:', e);
+    }
+    const videoSettings = videoTrack.getSettings();
+    console.log('CONTENT: Video settings:', videoSettings);
+
+    // Try Region Capture (CropTarget) for best-quality element cropping (no canvas resample)
+    if (typeof CropTarget !== 'undefined' && typeof videoTrack.cropTo === 'function' && selectedElement) {
+      try {
+        // Require tab surface to support element cropping
+        if (videoSettings.displaySurface && videoSettings.displaySurface !== 'browser') {
+          console.warn('CONTENT: displaySurface is not "browser"; Region Capture may not be supported. Falling back to canvas.');
+        } else {
+          const target = await CropTarget.fromElement(selectedElement);
+          await videoTrack.cropTo(target);
+
+          // Build stream directly from cropped video track (+ audio if available)
+          const audioTracksRC = displayStream.getAudioTracks();
+          const combinedStreamRC = new MediaStream([videoTrack, ...audioTracksRC]);
+
+          // Recorder options (prefer VP8 at high bitrate; fallback to VP9)
+          let optionsRC;
+          const wantVp8WithAudioRC = { mimeType: 'video/webm;codecs=vp8,opus', videoBitsPerSecond: 20000000, audioBitsPerSecond: 128000 };
+          const wantVp8NoAudioRC   = { mimeType: 'video/webm;codecs=vp8',      videoBitsPerSecond: 20000000 };
+          const wantVp9WithAudioRC = { mimeType: 'video/webm;codecs=vp9,opus', videoBitsPerSecond: 14000000, audioBitsPerSecond: 128000 };
+          const wantVp9NoAudioRC   = { mimeType: 'video/webm;codecs=vp9',      videoBitsPerSecond: 14000000 };
+
+          if (audioTracksRC.length > 0) {
+            optionsRC = MediaRecorder.isTypeSupported(wantVp8WithAudioRC.mimeType) ? wantVp8WithAudioRC
+                      : MediaRecorder.isTypeSupported(wantVp9WithAudioRC.mimeType) ? wantVp9WithAudioRC
+                      : { videoBitsPerSecond: 10000000, audioBitsPerSecond: 128000 };
+          } else {
+            optionsRC = MediaRecorder.isTypeSupported(wantVp8NoAudioRC.mimeType) ? wantVp8NoAudioRC
+                      : MediaRecorder.isTypeSupported(wantVp9NoAudioRC.mimeType) ? wantVp9NoAudioRC
+                      : { videoBitsPerSecond: 10000000 };
+          }
+
+          contentMediaRecorder = new MediaRecorder(combinedStreamRC, optionsRC);
+          console.log('CONTENT: MediaRecorder (Region Capture) created with mimeType:', contentMediaRecorder.mimeType);
+          contentRecordedChunks = [];
+
+          contentMediaRecorder.ondataavailable = (event) => {
+            if (event.data && event.data.size > 0) {
+              contentRecordedChunks.push(event.data);
+            }
+          };
+
+          contentMediaRecorder.onstop = () => {
+            saveRecordingFromContent(contentRecordedChunks);
+            cleanupRecording();
+          };
+
+          console.log('CONTENT: Starting focused recording via Region Capture...');
+          contentMediaRecorder.start();
+          console.log('CONTENT: Recording started, state:', contentMediaRecorder.state);
+
+          // Region Capture path succeeds; skip canvas pipeline
+          return { success: true };
+        }
+      } catch (rcErr) {
+        console.warn('CONTENT: Region Capture cropTo failed; falling back to canvas:', rcErr);
+      }
+    }
+    // Allow Window/Screen capture for now; proceed with canvas pipeline but warn in logs.
+    if (videoSettings.displaySurface && videoSettings.displaySurface !== 'browser') {
+      console.warn('CONTENT: Proceeding with non-tab capture (displaySurface="%s"). Cropping may include browser UI.', videoSettings.displaySurface);
+    }
+    // Hint encoder to preserve UI/text detail over motion when possible
+    if (videoTrack && 'contentHint' in videoTrack) {
+      try { videoTrack.contentHint = 'text'; } catch (e) { /* ignore */ }
+    }
+
+    const dpr = window.devicePixelRatio || 1;
+    const contentRect = contentArea;
+
+    // Optional padding from settings (CSS pixels)
+    const padLeft = Math.max(0, parseInt(settings?.leftPadding ?? 0));
+    const padRight = Math.max(0, parseInt(settings?.rightPadding ?? 0));
+    const padTop = Math.max(0, parseInt(settings?.topPadding ?? 0));
+    const padBottom = Math.max(0, parseInt(settings?.bottomPadding ?? 0));
+
+    // Apply padding around the detected content area (CSS pixels)
+    const paddedXCss = contentRect.x - padLeft;
+    const paddedYCss = contentRect.y - padTop;
+    const paddedWCss = contentRect.width + padLeft + padRight;
+    const paddedHCss = contentRect.height + padTop + padBottom;
+
+    // Map CSS pixels to video pixels using the actual captured ratio
+    // Map CSS pixels to video pixels using per-axis ratios derived from captured track and viewport
+    const cssWidth = (window.visualViewport?.width || window.innerWidth);
+    const cssHeight = (window.visualViewport?.height || window.innerHeight);
+    const videoW0 = videoSettings.width || Math.round(cssWidth * dpr);
+    const videoH0 = videoSettings.height || Math.round(cssHeight * dpr);
+    const ratioX = videoW0 / cssWidth;
+    const ratioY = videoH0 / cssHeight;
+ 
+    // Convert to physical pixels using measured per-axis ratios
+    let srcX = Math.max(0, Math.round(paddedXCss * ratioX));
+    let srcY = Math.max(0, Math.round(paddedYCss * ratioY));
+    let srcW = Math.max(1, Math.round(paddedWCss * ratioX));
+    let srcH = Math.max(1, Math.round(paddedHCss * ratioY));
+
+    // Initial clamp using track settings (screenVideo not yet created here)
+    let videoW = videoSettings.width || Math.round(window.innerWidth * dpr);
+    let videoH = videoSettings.height || Math.round(window.innerHeight * dpr);
+    if (Number.isFinite(videoW) && Number.isFinite(videoH) && videoW > 0 && videoH > 0) {
+      srcX = Math.min(Math.max(0, srcX), Math.max(0, videoW - 1));
+      srcY = Math.min(Math.max(0, srcY), Math.max(0, videoH - 1));
+      srcW = Math.min(srcW, Math.max(1, videoW - srcX));
+      srcH = Math.min(srcH, Math.max(1, videoH - srcY));
+    }
+
+    // Apply optional scale factor from settings (string or number)
+    let scaleFactor = 1;
+    if (settings && typeof settings.scaleFactor !== 'undefined') {
+      const sf = typeof settings.scaleFactor === 'string' ? parseFloat(settings.scaleFactor) : settings.scaleFactor;
+      if (isFinite(sf) && sf > 0) {
+        scaleFactor = sf;
+      }
+    }
+
+    // Guarantee at least 1280x720 output while preserving aspect ratio and never downscale
+    const minW = 1280;
+    const minH = 720;
+    const scaleUp = Math.max(1, scaleFactor, minW / srcW, minH / srcH);
+    const canvasWidth = Math.round(srcW * scaleUp);
+    const canvasHeight = Math.round(srcH * scaleUp);
+    console.log('CONTENT: Crop src rect (px):', { srcX, srcY, srcW, srcH });
+    console.log('CONTENT: Output canvas (px):', { canvasWidth, canvasHeight, minW: 1280, minH: 720, scaleUp });
+
+    // Create canvas sized to the cropped area
+    canvas = document.createElement('canvas');
+    canvas.width = canvasWidth;
+    canvas.height = canvasHeight;
+    canvas.style.display = 'none';
+    document.body.appendChild(canvas);
+
+    canvasContext = canvas.getContext('2d', { alpha: false, colorSpace: 'srgb', desynchronized: true });
+    // Reduce blur when scaling/cropping; avoid blank-frame flicker by copying over existing pixels
+    if (canvasContext) {
+      canvasContext.imageSmoothingEnabled = false;
+      // vendor flags (harmless where unsupported)
+      canvasContext.webkitImageSmoothingEnabled = false;
+      canvasContext.msImageSmoothingEnabled = false;
+      try { canvasContext.globalCompositeOperation = 'copy'; } catch (e) { /* ignore */ }
+    }
+
+    // Create video element to draw from stream
+    screenVideo = document.createElement('video');
+    screenVideo.srcObject = displayStream;
+    screenVideo.playsInline = true;
+    screenVideo.muted = true;
+    screenVideo.style.display = 'none';
+    document.body.appendChild(screenVideo);
+
+    await screenVideo.play();
+    // Ensure intrinsic video dimensions are available before computing crop
+    await new Promise(resolve => {
+      if (screenVideo.readyState >= 2 && screenVideo.videoWidth && screenVideo.videoHeight) {
+        resolve();
+      } else {
+        screenVideo.addEventListener('loadedmetadata', () => resolve(), { once: true });
+      }
+    });
+    // Refine mapping/clamp now that intrinsic dimensions are known
+    {
+      const vW = (screenVideo && screenVideo.videoWidth) ? screenVideo.videoWidth : 0;
+      const vH = (screenVideo && screenVideo.videoHeight) ? screenVideo.videoHeight : 0;
+      if (Number.isFinite(vW) && Number.isFinite(vH) && vW > 0 && vH > 0) {
+        // Use accurate per-axis CSS->video ratios based on intrinsic dimensions
+        const cssW = (window.visualViewport?.width || window.innerWidth);
+        const cssH = (window.visualViewport?.height || window.innerHeight);
+        const ratioX2 = vW / cssW;
+        const ratioY2 = vH / cssH;
+
+        // Recompute source crop using per-axis ratios
+        srcX = Math.max(0, Math.round(paddedXCss * ratioX2));
+        srcY = Math.max(0, Math.round(paddedYCss * ratioY2));
+        srcW = Math.max(1, Math.round(paddedWCss * ratioX2));
+        srcH = Math.max(1, Math.round(paddedHCss * ratioY2));
+
+        // Clamp within bounds
+        srcX = Math.min(Math.max(0, srcX), Math.max(0, vW - 1));
+        srcY = Math.min(Math.max(0, srcY), Math.max(0, vH - 1));
+        srcW = Math.min(srcW, Math.max(1, vW - srcX));
+        srcH = Math.min(srcH, Math.max(1, vH - srcY));
+
+        // Recompute output canvas size after final clamp to ensure >=1280x720
+        const minW2 = 1280;
+        const minH2 = 720;
+        const refinedScaleUp = Math.max(scaleFactor, minW2 / srcW, minH2 / srcH);
+        const refinedCanvasWidth = Math.round(srcW * refinedScaleUp);
+        const refinedCanvasHeight = Math.round(srcH * refinedScaleUp);
+        if (canvas && (canvas.width !== refinedCanvasWidth || canvas.height !== refinedCanvasHeight)) {
+          canvas.width = refinedCanvasWidth;
+          canvas.height = refinedCanvasHeight;
+        }
+      } else {
+        // If intrinsic dimensions aren't available, keep initial mapping/clamp
+      }
+    }
+
+    // Animation loop to draw cropped focused area; prefer ImageCapture to reduce color artifacts
+    if (typeof ImageCapture !== 'undefined') {
+      imageCapture = new ImageCapture(videoTrack);
+
+      const drawWithImageCapture = async () => {
+        if (!canvasContext || !screenVideo) return;
+        try {
+          const bitmap = await imageCapture.grabFrame();
+          // Avoid clearRect to prevent momentary blank frames if a draw fails
+          canvasContext.drawImage(
+            bitmap,
+            srcX, srcY, srcW, srcH,
+            0, 0, canvasWidth, canvasHeight
+          );
+          if (bitmap && typeof bitmap.close === 'function') {
+            bitmap.close();
+          }
+        } catch (err) {
+          // Intermittent grabFrame failures can happen; continue the loop
+        }
+
+        if (screenVideo && typeof screenVideo.requestVideoFrameCallback === 'function') {
+          screenVideo.requestVideoFrameCallback(() => { drawWithImageCapture(); });
+        } else {
+          animationFrameId = requestAnimationFrame(() => { drawWithImageCapture(); });
+        }
+      };
+
+      // Kick off the draw loop
+      drawWithImageCapture();
+    } else {
+      // Fallback: sync to video frames using drawImage on the <video>
+      function startDrawing() {
+        if (screenVideo && typeof screenVideo.requestVideoFrameCallback === 'function') {
+          const draw = () => {
+            if (!canvasContext || !screenVideo) return;
+            // Avoid clearRect to prevent momentary blank frames
+            canvasContext.drawImage(
+              screenVideo,
+              srcX, srcY, srcW, srcH,
+              0, 0, canvasWidth, canvasHeight
+            );
+            screenVideo.requestVideoFrameCallback(draw);
+          };
+          screenVideo.requestVideoFrameCallback(draw);
+        } else {
+          const rafDraw = () => {
+            if (!canvasContext || !screenVideo) return;
+            // Avoid clearRect to prevent momentary blank frames
+            canvasContext.drawImage(
+              screenVideo,
+              srcX, srcY, srcW, srcH,
+              0, 0, canvasWidth, canvasHeight
+            );
+            animationFrameId = requestAnimationFrame(rafDraw);
+          };
+          rafDraw();
+        }
+      }
+      startDrawing();
+    }
+
+    // Create canvas stream honoring configured frame rate (limit to source FPS to avoid duplicates)
+    const fps = settings?.frameRate || 30;
+    const srcFps = (videoTrack.getSettings && videoTrack.getSettings().frameRate) ? videoTrack.getSettings().frameRate : fps;
+    const outFps = Math.min(fps, srcFps || fps);
+    canvasStream = canvas.captureStream(outFps);
+
+    // Add audio track if available from display stream
+    const audioTracks = displayStream.getAudioTracks();
+    let combinedStream = canvasStream;
+    if (audioTracks.length > 0) {
+      const audioStream = new MediaStream(audioTracks);
+      combinedStream = new MediaStream([
+        ...canvasStream.getVideoTracks(),
+        ...audioStream.getAudioTracks()
+      ]);
+    }
+
+    // Prefer VP8 for broader compatibility and fewer color artifacts; fall back to VP9 if needed
+    let options;
+    // Raise bitrate to reduce banding/desaturation; prefer VP8 for UI detail
+    const wantVp8WithAudio = { mimeType: 'video/webm;codecs=vp8,opus', videoBitsPerSecond: 20000000, audioBitsPerSecond: 128000 };
+    const wantVp8NoAudio   = { mimeType: 'video/webm;codecs=vp8',      videoBitsPerSecond: 20000000 };
+    const wantVp9WithAudio = { mimeType: 'video/webm;codecs=vp9,opus', videoBitsPerSecond: 14000000, audioBitsPerSecond: 128000 };
+    const wantVp9NoAudio   = { mimeType: 'video/webm;codecs=vp9',      videoBitsPerSecond: 14000000 };
+ 
+    if (audioTracks.length > 0) {
+      options = MediaRecorder.isTypeSupported(wantVp8WithAudio.mimeType) ? wantVp8WithAudio
+               : MediaRecorder.isTypeSupported(wantVp9WithAudio.mimeType) ? wantVp9WithAudio
+               : { videoBitsPerSecond: 10000000, audioBitsPerSecond: 128000 };
+    } else {
+      options = MediaRecorder.isTypeSupported(wantVp8NoAudio.mimeType) ? wantVp8NoAudio
+               : MediaRecorder.isTypeSupported(wantVp9NoAudio.mimeType) ? wantVp9NoAudio
+               : { videoBitsPerSecond: 10000000 };
+    }
+
+    contentMediaRecorder = new MediaRecorder(combinedStream, options);
     console.log('CONTENT: MediaRecorder created with mimeType:', contentMediaRecorder.mimeType);
     contentRecordedChunks = [];
 
@@ -562,38 +993,130 @@ async function startRecording(settings) {
       saveRecordingFromContent(contentRecordedChunks);
 
       // Clean up
-      contentRecordedChunks = [];
+      cleanupRecording();
     };
 
-    console.log('CONTENT: Starting recording...');
-    contentMediaRecorder.start(1000);
+    console.log('CONTENT: Starting focused recording...');
+    // Use a single continuous recording (no timeslice) to avoid chunk boundary glitches
+    contentMediaRecorder.start();
     console.log('CONTENT: Recording started, state:', contentMediaRecorder.state);
 
     return { success: true };
   } catch (error) {
     console.error('CONTENT: Error starting recording:', error);
+    cleanupRecording();
     return { success: false, message: error.message };
   }
 }
 
-function stopRecording() {
+function cleanupRecording() {
+  if (animationFrameId) {
+    cancelAnimationFrame(animationFrameId);
+    animationFrameId = null;
+  }
+
+  if (screenVideo) {
+    screenVideo.pause();
+    screenVideo.srcObject = null;
+    if (screenVideo.parentNode) {
+      screenVideo.parentNode.removeChild(screenVideo);
+    }
+    screenVideo = null;
+  }
+
+  if (canvas) {
+    if (canvas.parentNode) {
+      canvas.parentNode.removeChild(canvas);
+    }
+    canvas = null;
+  }
+
+  if (canvasStream) {
+    try {
+      canvasStream.getTracks().forEach(track => track.stop());
+    } catch (e) {}
+    canvasStream = null;
+  }
+
+  if (displayStream) {
+    // Remove banner stop listeners before stopping tracks
+    try {
+      if (onDisplayStreamEnded) {
+        try { displayStream.removeEventListener('inactive', onDisplayStreamEnded); } catch (e) {}
+        try { displayStream.getVideoTracks().forEach(track => { try { track.removeEventListener('ended', onDisplayStreamEnded); } catch (e) {} }); } catch (e) {}
+        try { displayStream.getAudioTracks().forEach(track => { try { track.removeEventListener('ended', onDisplayStreamEnded); } catch (e) {} }); } catch (e) {}
+      }
+    } catch (e) {}
+    onDisplayStreamEnded = null;
+
+    try {
+      displayStream.getTracks().forEach(track => track.stop());
+    } catch (e) {}
+    displayStream = null;
+  }
+
+  canvasContext = null;
+  contentRecordedChunks = [];
+}
+
+async function stopRecording() {
+  let didStop = false;
+
   if (contentMediaRecorder && contentMediaRecorder.state === 'recording') {
     console.log('CONTENT: Stopping recording...');
     contentMediaRecorder.stop();
-    return { success: true };
-  } else {
-    return { success: false, message: 'No recording in progress' };
+    didStop = true;
   }
+
+  // Stop canvas tracks
+  if (canvasStream) {
+    try {
+      canvasStream.getTracks().forEach(track => track.stop());
+    } catch (e) {}
+  }
+
+  // Stop the original display stream so Chrome "sharing" banner goes away
+  if (displayStream) {
+    try {
+      displayStream.getTracks().forEach(track => track.stop());
+    } catch (e) {}
+    displayStream = null;
+  }
+
+  if (didStop) {
+    // Ensure popup immediately reflects non-recording state even if background broadcast is delayed
+    try {
+      chrome.runtime.sendMessage({ type: 'recordingStatus', isRecording: false }, () => {
+        const err = chrome.runtime.lastError; if (err) console.log('recordingStatus send error:', err);
+      });
+      chrome.runtime.sendMessage({ type: 'timerUpdate', seconds: 0 }, () => {
+        const err = chrome.runtime.lastError; if (err) console.log('timerUpdate send error:', err);
+      });
+      chrome.runtime.sendMessage({ type: 'forceUiReset' }, () => {
+        const err = chrome.runtime.lastError; if (err) console.log('forceUiReset send error:', err);
+      });
+    } catch (e) {
+      console.log('CONTENT: stopRecording UI reset messaging exception:', e);
+    }
+  }
+  return didStop ? { success: true } : { success: false, message: 'No recording in progress' };
 }
 
 function saveRecordingFromContent(chunks) {
   if (!chunks || chunks.length === 0) {
     console.error('CONTENT: No recorded data available');
-    chrome.runtime.sendMessage({
-      type: 'downloadReady',
-      success: false,
-      message: 'No recorded data available'
-    });
+    try {
+      chrome.runtime.sendMessage({
+        type: 'downloadReady',
+        success: false,
+        message: 'No recorded data available'
+      }, () => {
+        const err = chrome.runtime.lastError;
+        if (err) console.log('downloadReady error:', err);
+      });
+    } catch (e) {
+      console.log('downloadReady exception:', e);
+    }
     return;
   }
 
@@ -619,11 +1142,18 @@ function saveRecordingFromContent(chunks) {
   URL.revokeObjectURL(url);
 
   // Notify background of success
-  chrome.runtime.sendMessage({
-    type: 'downloadReady',
-    success: true,
-    message: `Recording saved as ${filename}`
-  });
+  try {
+    chrome.runtime.sendMessage({
+      type: 'downloadReady',
+      success: true,
+      message: `Recording saved as ${filename}`
+    }, () => {
+      const err = chrome.runtime.lastError;
+      if (err) console.log('downloadReady error:', err);
+    });
+  } catch (e) {
+    console.log('downloadReady exception:', e);
+  }
 
   console.log('CONTENT: Recording download initiated');
 }
